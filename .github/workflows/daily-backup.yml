@@ -1,0 +1,66 @@
+name: Backup diario a Backblaze B2
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  backup:
+    name: Exportar Supabase (pg_dump + CSVs) y subir a B2
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Instalar postgresql-client-17 (PGDG) y boto3
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          pip install boto3 --quiet
+
+      - name: Exportar dump binario y tablas públicas en CSV
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          mkdir -p backups
+          /usr/lib/postgresql/17/bin/pg_dump -Fc --no-owner --no-acl "$DATABASE_URL" -f backups/hypearchive.dump
+          TABLES=$(/usr/lib/postgresql/17/bin/psql "$DATABASE_URL" -t -A -c \
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;")
+          for TABLE in $TABLES; do
+            echo "Exportando $TABLE..."
+            /usr/lib/postgresql/17/bin/psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "\COPY \"$TABLE\" TO 'backups/$TABLE.csv' WITH CSV HEADER"
+          done
+
+      - name: Subir a Backblaze B2
+        env:
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+        run: |
+          python3 << 'EOF'
+          import os
+          from datetime import datetime, timezone
+          import boto3
+
+          s3 = boto3.client(
+              's3',
+              endpoint_url=f"https://{os.environ['B2_ENDPOINT']}",
+              aws_access_key_id=os.environ['B2_KEY_ID'],
+              aws_secret_access_key=os.environ['B2_APP_KEY'],
+              region_name='us-east-1',
+          )
+
+          bucket = os.environ['B2_BUCKET_NAME']
+          date_str = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+
+          for filename in sorted(os.listdir('backups')):
+              if not (filename.endswith('.csv') or filename.endswith('.dump')):
+                  continue
+              s3.upload_file(f'backups/{filename}', bucket, f'{date_str}/{filename}')
+              print(f'Subido: {date_str}/{filename}')
+
+          print('Backup completado.')
+          EOF
